@@ -36,6 +36,20 @@ export interface HookEvent {
   timestamp?: number;
   model_name?: string;
 
+  // Panakoes telemetry: idempotency key for safe flusher retries.
+  // Stored as first-class column; if a row with the same key already exists
+  // on POST /events, the server returns the existing row (200 OK) instead
+  // of inserting a duplicate.
+  idempotency_key?: string;
+
+  // Panakoes telemetry: W3C trace context promoted to first-class columns.
+  // These values are also still present inside payload (no data loss for
+  // existing clients); promoting them lets parent-child trace queries
+  // skip JSON extraction.
+  trace_id?: string;
+  span_id?: string;
+  parent_span_id?: string;
+
   // NEW: Optional HITL data
   humanInTheLoop?: HumanInTheLoop;
   humanInTheLoopStatus?: HumanInTheLoopStatus;
@@ -45,94 +59,4 @@ export interface FilterOptions {
   source_apps: string[];
   session_ids: string[];
   hook_event_types: string[];
-}
-
-// Theme-related interfaces for server-side storage and API
-export interface ThemeColors {
-  primary: string;
-  primaryHover: string;
-  primaryLight: string;
-  primaryDark: string;
-  bgPrimary: string;
-  bgSecondary: string;
-  bgTertiary: string;
-  bgQuaternary: string;
-  textPrimary: string;
-  textSecondary: string;
-  textTertiary: string;
-  textQuaternary: string;
-  borderPrimary: string;
-  borderSecondary: string;
-  borderTertiary: string;
-  accentSuccess: string;
-  accentWarning: string;
-  accentError: string;
-  accentInfo: string;
-  shadow: string;
-  shadowLg: string;
-  hoverBg: string;
-  activeBg: string;
-  focusRing: string;
-}
-
-export interface Theme {
-  id: string;
-  name: string;
-  displayName: string;
-  description?: string;
-  colors: ThemeColors;
-  isPublic: boolean;
-  authorId?: string;
-  authorName?: string;
-  createdAt: number;
-  updatedAt: number;
-  tags: string[];
-  downloadCount?: number;
-  rating?: number;
-  ratingCount?: number;
-}
-
-export interface ThemeSearchQuery {
-  query?: string;
-  tags?: string[];
-  authorId?: string;
-  isPublic?: boolean;
-  sortBy?: 'name' | 'created' | 'updated' | 'downloads' | 'rating';
-  sortOrder?: 'asc' | 'desc';
-  limit?: number;
-  offset?: number;
-}
-
-export interface ThemeShare {
-  id: string;
-  themeId: string;
-  shareToken: string;
-  expiresAt?: number;
-  isPublic: boolean;
-  allowedUsers: string[];
-  createdAt: number;
-  accessCount: number;
-}
-
-export interface ThemeRating {
-  id: string;
-  themeId: string;
-  userId: string;
-  rating: number; // 1-5
-  comment?: string;
-  createdAt: number;
-}
-
-export interface ThemeValidationError {
-  field: string;
-  message: string;
-  code: string;
-}
-
-export interface ApiResponse<T = any> {
-  success: boolean;
-  data?: T;
-  error?: string;
-  message?: string;
-  validationErrors?: ThemeValidationError[];
 }

@@ -1,15 +1,5 @@
-import { initDatabase, insertEvent, getFilterOptions, getRecentEvents, updateEventHITLResponse } from './db';
+import { initDatabase, insertEvent, getFilterOptions, getRecentEvents, updateEventHITLResponse, getEventByIdempotencyKey } from './db';
 import type { HookEvent, HumanInTheLoopResponse } from './types';
-import { 
-  createTheme, 
-  updateThemeById, 
-  getThemeById, 
-  searchThemes, 
-  deleteThemeById, 
-  exportThemeById, 
-  importTheme,
-  getThemeStats 
-} from './theme';
 
 // Initialize database
 initDatabase();
@@ -112,7 +102,7 @@ const server = Bun.serve({
     const headers = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Allow-Headers': 'Content-Type, Idempotency-Key',
     };
     
     // Handle preflight
@@ -135,7 +125,7 @@ const server = Bun.serve({
     if (url.pathname === '/events' && req.method === 'POST') {
       try {
         const event: HookEvent = await req.json();
-        
+
         // Validate required fields
         if (!event.source_app || !event.session_id || !event.hook_event_type || !event.payload) {
           return new Response(JSON.stringify({ error: 'Missing required fields' }), {
@@ -143,10 +133,44 @@ const server = Bun.serve({
             headers: { ...headers, 'Content-Type': 'application/json' }
           });
         }
-        
+
+        // Panakoes telemetry: honour the Idempotency-Key header. The flusher
+        // sends a stable key per (session_id, tool_use_id, hook_event_name);
+        // a retry after a crash MUST NOT create a duplicate row. If a row
+        // with this key already exists, return it as a 200 OK and skip the
+        // insert + broadcast.
+        const idempotencyKey = req.headers.get('Idempotency-Key');
+        if (idempotencyKey) {
+          const existing = getEventByIdempotencyKey(idempotencyKey);
+          if (existing) {
+            return new Response(JSON.stringify(existing), {
+              headers: {
+                ...headers,
+                'Content-Type': 'application/json',
+                'Idempotent-Replay': 'true'
+              }
+            });
+          }
+          event.idempotency_key = idempotencyKey;
+        }
+
+        // Panakoes telemetry: extract W3C trace context from the payload so
+        // the insert sees them. db.insertEvent will store them as first-class
+        // columns while leaving payload untouched.
+        const payload = event.payload || {};
+        if (event.trace_id === undefined && typeof payload.trace_id === 'string') {
+          event.trace_id = payload.trace_id;
+        }
+        if (event.span_id === undefined && typeof payload.span_id === 'string') {
+          event.span_id = payload.span_id;
+        }
+        if (event.parent_span_id === undefined && typeof payload.parent_span_id === 'string') {
+          event.parent_span_id = payload.parent_span_id;
+        }
+
         // Insert event into database
         const savedEvent = insertEvent(event);
-        
+
         // Broadcast to all WebSocket clients
         const message = JSON.stringify({ type: 'event', data: savedEvent });
         wsClients.forEach(client => {
@@ -157,7 +181,7 @@ const server = Bun.serve({
             wsClients.delete(client);
           }
         });
-        
+
         return new Response(JSON.stringify(savedEvent), {
           headers: { ...headers, 'Content-Type': 'application/json' }
         });
@@ -240,182 +264,6 @@ const server = Bun.serve({
       }
     }
 
-    // Theme API endpoints
-    
-    // POST /api/themes - Create a new theme
-    if (url.pathname === '/api/themes' && req.method === 'POST') {
-      try {
-        const themeData = await req.json();
-        const result = await createTheme(themeData);
-        
-        const status = result.success ? 201 : 400;
-        return new Response(JSON.stringify(result), {
-          status,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      } catch (error) {
-        console.error('Error creating theme:', error);
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Invalid request body' 
-        }), {
-          status: 400,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-    }
-    
-    // GET /api/themes - Search themes
-    if (url.pathname === '/api/themes' && req.method === 'GET') {
-      const query = {
-        query: url.searchParams.get('query') || undefined,
-        isPublic: url.searchParams.get('isPublic') ? url.searchParams.get('isPublic') === 'true' : undefined,
-        authorId: url.searchParams.get('authorId') || undefined,
-        sortBy: url.searchParams.get('sortBy') as any || undefined,
-        sortOrder: url.searchParams.get('sortOrder') as any || undefined,
-        limit: url.searchParams.get('limit') ? parseInt(url.searchParams.get('limit')!) : undefined,
-        offset: url.searchParams.get('offset') ? parseInt(url.searchParams.get('offset')!) : undefined,
-      };
-      
-      const result = await searchThemes(query);
-      return new Response(JSON.stringify(result), {
-        headers: { ...headers, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    // GET /api/themes/:id - Get a specific theme
-    if (url.pathname.startsWith('/api/themes/') && req.method === 'GET') {
-      const id = url.pathname.split('/')[3];
-      if (!id) {
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Theme ID is required' 
-        }), {
-          status: 400,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-      
-      const result = await getThemeById(id);
-      const status = result.success ? 200 : 404;
-      return new Response(JSON.stringify(result), {
-        status,
-        headers: { ...headers, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    // PUT /api/themes/:id - Update a theme
-    if (url.pathname.startsWith('/api/themes/') && req.method === 'PUT') {
-      const id = url.pathname.split('/')[3];
-      if (!id) {
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Theme ID is required' 
-        }), {
-          status: 400,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-      
-      try {
-        const updates = await req.json();
-        const result = await updateThemeById(id, updates);
-        
-        const status = result.success ? 200 : 400;
-        return new Response(JSON.stringify(result), {
-          status,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      } catch (error) {
-        console.error('Error updating theme:', error);
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Invalid request body' 
-        }), {
-          status: 400,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-    }
-    
-    // DELETE /api/themes/:id - Delete a theme
-    if (url.pathname.startsWith('/api/themes/') && req.method === 'DELETE') {
-      const id = url.pathname.split('/')[3];
-      if (!id) {
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Theme ID is required' 
-        }), {
-          status: 400,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-      
-      const authorId = url.searchParams.get('authorId');
-      const result = await deleteThemeById(id, authorId || undefined);
-      
-      const status = result.success ? 200 : (result.error?.includes('not found') ? 404 : 403);
-      return new Response(JSON.stringify(result), {
-        status,
-        headers: { ...headers, 'Content-Type': 'application/json' }
-      });
-    }
-    
-    // GET /api/themes/:id/export - Export a theme
-    if (url.pathname.match(/^\/api\/themes\/[^\/]+\/export$/) && req.method === 'GET') {
-      const id = url.pathname.split('/')[3];
-      
-      const result = await exportThemeById(id);
-      if (!result.success) {
-        const status = result.error?.includes('not found') ? 404 : 400;
-        return new Response(JSON.stringify(result), {
-          status,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-      
-      return new Response(JSON.stringify(result.data), {
-        headers: { 
-          ...headers, 
-          'Content-Type': 'application/json',
-          'Content-Disposition': `attachment; filename="${result.data.theme.name}.json"`
-        }
-      });
-    }
-    
-    // POST /api/themes/import - Import a theme
-    if (url.pathname === '/api/themes/import' && req.method === 'POST') {
-      try {
-        const importData = await req.json();
-        const authorId = url.searchParams.get('authorId');
-        
-        const result = await importTheme(importData, authorId || undefined);
-        
-        const status = result.success ? 201 : 400;
-        return new Response(JSON.stringify(result), {
-          status,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      } catch (error) {
-        console.error('Error importing theme:', error);
-        return new Response(JSON.stringify({ 
-          success: false, 
-          error: 'Invalid import data' 
-        }), {
-          status: 400,
-          headers: { ...headers, 'Content-Type': 'application/json' }
-        });
-      }
-    }
-    
-    // GET /api/themes/stats - Get theme statistics
-    if (url.pathname === '/api/themes/stats' && req.method === 'GET') {
-      const result = await getThemeStats();
-      return new Response(JSON.stringify(result), {
-        headers: { ...headers, 'Content-Type': 'application/json' }
-      });
-    }
-    
     // WebSocket upgrade
     if (url.pathname === '/stream') {
       const success = server.upgrade(req);
