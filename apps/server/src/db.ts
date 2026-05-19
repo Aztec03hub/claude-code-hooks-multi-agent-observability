@@ -1,15 +1,22 @@
 import { Database } from 'bun:sqlite';
-import type { HookEvent, FilterOptions, Theme, ThemeSearchQuery } from './types';
+import type { HookEvent, FilterOptions } from './types';
 
 let db: Database;
 
 export function initDatabase(): void {
   db = new Database('events.db');
-  
+
   // Enable WAL mode for better concurrent performance
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = NORMAL');
-  
+
+  // Panakoes fork cleanup: the upstream theme-sharing system (themes,
+  // theme_shares, theme_ratings) is not used here. Drop them defensively
+  // so existing databases shed the dead tables on startup.
+  db.exec('DROP TABLE IF EXISTS theme_ratings');
+  db.exec('DROP TABLE IF EXISTS theme_shares');
+  db.exec('DROP TABLE IF EXISTS themes');
+
   // Create events table
   db.exec(`
     CREATE TABLE IF NOT EXISTS events (
@@ -20,112 +27,111 @@ export function initDatabase(): void {
       payload TEXT NOT NULL,
       chat TEXT,
       summary TEXT,
-      timestamp INTEGER NOT NULL
+      timestamp INTEGER NOT NULL,
+      idempotency_key TEXT,
+      trace_id TEXT,
+      span_id TEXT,
+      parent_span_id TEXT
     )
   `);
-  
-  // Check if chat column exists, add it if not (for migration)
+
+  // Idempotent column migrations for existing databases. SQLite does not
+  // support ADD COLUMN IF NOT EXISTS, so we read PRAGMA table_info first
+  // and only ALTER when the column is missing.
   try {
     const columns = db.prepare("PRAGMA table_info(events)").all() as any[];
-    const hasChatColumn = columns.some((col: any) => col.name === 'chat');
-    if (!hasChatColumn) {
+    const hasColumn = (name: string) => columns.some((col: any) => col.name === name);
+
+    if (!hasColumn('chat')) {
       db.exec('ALTER TABLE events ADD COLUMN chat TEXT');
     }
-
-    // Check if summary column exists, add it if not (for migration)
-    const hasSummaryColumn = columns.some((col: any) => col.name === 'summary');
-    if (!hasSummaryColumn) {
+    if (!hasColumn('summary')) {
       db.exec('ALTER TABLE events ADD COLUMN summary TEXT');
     }
-
-    // Check if humanInTheLoop column exists, add it if not (for migration)
-    const hasHumanInTheLoopColumn = columns.some((col: any) => col.name === 'humanInTheLoop');
-    if (!hasHumanInTheLoopColumn) {
+    if (!hasColumn('humanInTheLoop')) {
       db.exec('ALTER TABLE events ADD COLUMN humanInTheLoop TEXT');
     }
-
-    // Check if humanInTheLoopStatus column exists, add it if not (for migration)
-    const hasHumanInTheLoopStatusColumn = columns.some((col: any) => col.name === 'humanInTheLoopStatus');
-    if (!hasHumanInTheLoopStatusColumn) {
+    if (!hasColumn('humanInTheLoopStatus')) {
       db.exec('ALTER TABLE events ADD COLUMN humanInTheLoopStatus TEXT');
     }
-
-    // Check if model_name column exists, add it if not (for migration)
-    const hasModelNameColumn = columns.some((col: any) => col.name === 'model_name');
-    if (!hasModelNameColumn) {
+    if (!hasColumn('model_name')) {
       db.exec('ALTER TABLE events ADD COLUMN model_name TEXT');
     }
+    if (!hasColumn('idempotency_key')) {
+      db.exec('ALTER TABLE events ADD COLUMN idempotency_key TEXT');
+    }
+    if (!hasColumn('trace_id')) {
+      db.exec('ALTER TABLE events ADD COLUMN trace_id TEXT');
+    }
+    if (!hasColumn('span_id')) {
+      db.exec('ALTER TABLE events ADD COLUMN span_id TEXT');
+    }
+    if (!hasColumn('parent_span_id')) {
+      db.exec('ALTER TABLE events ADD COLUMN parent_span_id TEXT');
+    }
   } catch (error) {
-    // If the table doesn't exist yet, the CREATE TABLE above will handle it
+    // If the table does not exist yet, the CREATE TABLE above will handle it
   }
-  
+
   // Create indexes for common queries
   db.exec('CREATE INDEX IF NOT EXISTS idx_source_app ON events(source_app)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_session_id ON events(session_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_hook_event_type ON events(hook_event_type)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_timestamp ON events(timestamp)');
-  
-  // Create themes table
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS themes (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL UNIQUE,
-      displayName TEXT NOT NULL,
-      description TEXT,
-      colors TEXT NOT NULL,
-      isPublic INTEGER NOT NULL DEFAULT 0,
-      authorId TEXT,
-      authorName TEXT,
-      createdAt INTEGER NOT NULL,
-      updatedAt INTEGER NOT NULL,
-      tags TEXT,
-      downloadCount INTEGER DEFAULT 0,
-      rating REAL DEFAULT 0,
-      ratingCount INTEGER DEFAULT 0
-    )
+
+  // Panakoes telemetry: unique index on idempotency_key so duplicate flusher
+  // POSTs collapse to a single row. Partial index (WHERE NOT NULL) keeps the
+  // index small for the legacy non-keyed event volume.
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_events_idempotency_key ON events(idempotency_key) WHERE idempotency_key IS NOT NULL');
+
+  // Panakoes telemetry: composite index on (trace_id, span_id) for
+  // parent-child trace queries that previously had to extract from
+  // the payload JSON blob on every JOIN.
+  db.exec('CREATE INDEX IF NOT EXISTS idx_events_trace ON events(trace_id, span_id)');
+}
+
+// Panakoes telemetry: lookup an event by its idempotency key. Returns the
+// existing row if any, null otherwise. Used by the POST /events handler to
+// short-circuit duplicate flusher retries.
+export function getEventByIdempotencyKey(idempotencyKey: string): HookEvent | null {
+  const stmt = db.prepare(`
+    SELECT id, source_app, session_id, hook_event_type, payload, chat, summary, timestamp,
+           humanInTheLoop, humanInTheLoopStatus, model_name, idempotency_key,
+           trace_id, span_id, parent_span_id
+    FROM events
+    WHERE idempotency_key = ?
   `);
-  
-  // Create theme shares table
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS theme_shares (
-      id TEXT PRIMARY KEY,
-      themeId TEXT NOT NULL,
-      shareToken TEXT NOT NULL UNIQUE,
-      expiresAt INTEGER,
-      isPublic INTEGER NOT NULL DEFAULT 0,
-      allowedUsers TEXT,
-      createdAt INTEGER NOT NULL,
-      accessCount INTEGER DEFAULT 0,
-      FOREIGN KEY (themeId) REFERENCES themes (id) ON DELETE CASCADE
-    )
-  `);
-  
-  // Create theme ratings table
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS theme_ratings (
-      id TEXT PRIMARY KEY,
-      themeId TEXT NOT NULL,
-      userId TEXT NOT NULL,
-      rating INTEGER NOT NULL,
-      comment TEXT,
-      createdAt INTEGER NOT NULL,
-      UNIQUE(themeId, userId),
-      FOREIGN KEY (themeId) REFERENCES themes (id) ON DELETE CASCADE
-    )
-  `);
-  
-  // Create indexes for theme tables
-  db.exec('CREATE INDEX IF NOT EXISTS idx_themes_name ON themes(name)');
-  db.exec('CREATE INDEX IF NOT EXISTS idx_themes_isPublic ON themes(isPublic)');
-  db.exec('CREATE INDEX IF NOT EXISTS idx_themes_createdAt ON themes(createdAt)');
-  db.exec('CREATE INDEX IF NOT EXISTS idx_theme_shares_token ON theme_shares(shareToken)');
-  db.exec('CREATE INDEX IF NOT EXISTS idx_theme_ratings_theme ON theme_ratings(themeId)');
+  const row = stmt.get(idempotencyKey) as any;
+
+  if (!row) return null;
+
+  return {
+    id: row.id,
+    source_app: row.source_app,
+    session_id: row.session_id,
+    hook_event_type: row.hook_event_type,
+    payload: JSON.parse(row.payload),
+    chat: row.chat ? JSON.parse(row.chat) : undefined,
+    summary: row.summary || undefined,
+    timestamp: row.timestamp,
+    humanInTheLoop: row.humanInTheLoop ? JSON.parse(row.humanInTheLoop) : undefined,
+    humanInTheLoopStatus: row.humanInTheLoopStatus ? JSON.parse(row.humanInTheLoopStatus) : undefined,
+    model_name: row.model_name || undefined,
+    idempotency_key: row.idempotency_key || undefined,
+    trace_id: row.trace_id || undefined,
+    span_id: row.span_id || undefined,
+    parent_span_id: row.parent_span_id || undefined
+  };
 }
 
 export function insertEvent(event: HookEvent): HookEvent {
   const stmt = db.prepare(`
-    INSERT INTO events (source_app, session_id, hook_event_type, payload, chat, summary, timestamp, humanInTheLoop, humanInTheLoopStatus, model_name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO events (
+      source_app, session_id, hook_event_type, payload, chat, summary, timestamp,
+      humanInTheLoop, humanInTheLoopStatus, model_name,
+      idempotency_key, trace_id, span_id, parent_span_id
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const timestamp = event.timestamp || Date.now();
@@ -135,6 +141,15 @@ export function insertEvent(event: HookEvent): HookEvent {
   if (event.humanInTheLoop && !humanInTheLoopStatus) {
     humanInTheLoopStatus = { status: 'pending' };
   }
+
+  // Panakoes telemetry: W3C trace context is promoted from inside the payload
+  // JSON to first-class columns at write time. We keep the payload untouched
+  // so existing clients reading payload.trace_id continue to work; the columns
+  // are an additional projection, not a replacement.
+  const payload = event.payload || {};
+  const trace_id = event.trace_id ?? payload.trace_id ?? null;
+  const span_id = event.span_id ?? payload.span_id ?? null;
+  const parent_span_id = event.parent_span_id ?? payload.parent_span_id ?? null;
 
   const result = stmt.run(
     event.source_app,
@@ -146,14 +161,21 @@ export function insertEvent(event: HookEvent): HookEvent {
     timestamp,
     event.humanInTheLoop ? JSON.stringify(event.humanInTheLoop) : null,
     humanInTheLoopStatus ? JSON.stringify(humanInTheLoopStatus) : null,
-    event.model_name || null
+    event.model_name || null,
+    event.idempotency_key || null,
+    trace_id,
+    span_id,
+    parent_span_id
   );
 
   return {
     ...event,
     id: result.lastInsertRowid as number,
     timestamp,
-    humanInTheLoopStatus
+    humanInTheLoopStatus,
+    trace_id: trace_id || undefined,
+    span_id: span_id || undefined,
+    parent_span_id: parent_span_id || undefined
   };
 }
 
@@ -161,7 +183,7 @@ export function getFilterOptions(): FilterOptions {
   const sourceApps = db.prepare('SELECT DISTINCT source_app FROM events ORDER BY source_app').all() as { source_app: string }[];
   const sessionIds = db.prepare('SELECT DISTINCT session_id FROM events ORDER BY session_id DESC LIMIT 300').all() as { session_id: string }[];
   const hookEventTypes = db.prepare('SELECT DISTINCT hook_event_type FROM events ORDER BY hook_event_type').all() as { hook_event_type: string }[];
-  
+
   return {
     source_apps: sourceApps.map(row => row.source_app),
     session_ids: sessionIds.map(row => row.session_id),
@@ -171,7 +193,9 @@ export function getFilterOptions(): FilterOptions {
 
 export function getRecentEvents(limit: number = 300): HookEvent[] {
   const stmt = db.prepare(`
-    SELECT id, source_app, session_id, hook_event_type, payload, chat, summary, timestamp, humanInTheLoop, humanInTheLoopStatus, model_name
+    SELECT id, source_app, session_id, hook_event_type, payload, chat, summary, timestamp,
+           humanInTheLoop, humanInTheLoopStatus, model_name, idempotency_key,
+           trace_id, span_id, parent_span_id
     FROM events
     ORDER BY timestamp DESC
     LIMIT ?
@@ -190,163 +214,12 @@ export function getRecentEvents(limit: number = 300): HookEvent[] {
     timestamp: row.timestamp,
     humanInTheLoop: row.humanInTheLoop ? JSON.parse(row.humanInTheLoop) : undefined,
     humanInTheLoopStatus: row.humanInTheLoopStatus ? JSON.parse(row.humanInTheLoopStatus) : undefined,
-    model_name: row.model_name || undefined
+    model_name: row.model_name || undefined,
+    idempotency_key: row.idempotency_key || undefined,
+    trace_id: row.trace_id || undefined,
+    span_id: row.span_id || undefined,
+    parent_span_id: row.parent_span_id || undefined
   })).reverse();
-}
-
-// Theme database functions
-export function insertTheme(theme: Theme): Theme {
-  const stmt = db.prepare(`
-    INSERT INTO themes (id, name, displayName, description, colors, isPublic, authorId, authorName, createdAt, updatedAt, tags, downloadCount, rating, ratingCount)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  
-  stmt.run(
-    theme.id,
-    theme.name,
-    theme.displayName,
-    theme.description || null,
-    JSON.stringify(theme.colors),
-    theme.isPublic ? 1 : 0,
-    theme.authorId || null,
-    theme.authorName || null,
-    theme.createdAt,
-    theme.updatedAt,
-    JSON.stringify(theme.tags),
-    theme.downloadCount || 0,
-    theme.rating || 0,
-    theme.ratingCount || 0
-  );
-  
-  return theme;
-}
-
-export function updateTheme(id: string, updates: Partial<Theme>): boolean {
-  const allowedFields = ['displayName', 'description', 'colors', 'isPublic', 'updatedAt', 'tags'];
-  const setClause = Object.keys(updates)
-    .filter(key => allowedFields.includes(key))
-    .map(key => `${key} = ?`)
-    .join(', ');
-  
-  if (!setClause) return false;
-  
-  const values = Object.keys(updates)
-    .filter(key => allowedFields.includes(key))
-    .map(key => {
-      if (key === 'colors' || key === 'tags') {
-        return JSON.stringify(updates[key as keyof Theme]);
-      }
-      if (key === 'isPublic') {
-        return updates[key as keyof Theme] ? 1 : 0;
-      }
-      return updates[key as keyof Theme];
-    });
-  
-  const stmt = db.prepare(`UPDATE themes SET ${setClause} WHERE id = ?`);
-  const result = stmt.run(...values, id);
-  
-  return result.changes > 0;
-}
-
-export function getTheme(id: string): Theme | null {
-  const stmt = db.prepare('SELECT * FROM themes WHERE id = ?');
-  const row = stmt.get(id) as any;
-  
-  if (!row) return null;
-  
-  return {
-    id: row.id,
-    name: row.name,
-    displayName: row.displayName,
-    description: row.description,
-    colors: JSON.parse(row.colors),
-    isPublic: Boolean(row.isPublic),
-    authorId: row.authorId,
-    authorName: row.authorName,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    tags: JSON.parse(row.tags || '[]'),
-    downloadCount: row.downloadCount,
-    rating: row.rating,
-    ratingCount: row.ratingCount
-  };
-}
-
-export function getThemes(query: ThemeSearchQuery = {}): Theme[] {
-  let sql = 'SELECT * FROM themes WHERE 1=1';
-  const params: any[] = [];
-  
-  if (query.isPublic !== undefined) {
-    sql += ' AND isPublic = ?';
-    params.push(query.isPublic ? 1 : 0);
-  }
-  
-  if (query.authorId) {
-    sql += ' AND authorId = ?';
-    params.push(query.authorId);
-  }
-  
-  if (query.query) {
-    sql += ' AND (name LIKE ? OR displayName LIKE ? OR description LIKE ?)';
-    const searchTerm = `%${query.query}%`;
-    params.push(searchTerm, searchTerm, searchTerm);
-  }
-  
-  // Add sorting
-  const sortBy = query.sortBy || 'created';
-  const sortOrder = query.sortOrder || 'desc';
-  const sortColumn = {
-    name: 'name',
-    created: 'createdAt',
-    updated: 'updatedAt',
-    downloads: 'downloadCount',
-    rating: 'rating'
-  }[sortBy] || 'createdAt';
-  
-  sql += ` ORDER BY ${sortColumn} ${sortOrder.toUpperCase()}`;
-  
-  // Add pagination
-  if (query.limit) {
-    sql += ' LIMIT ?';
-    params.push(query.limit);
-    
-    if (query.offset) {
-      sql += ' OFFSET ?';
-      params.push(query.offset);
-    }
-  }
-  
-  const stmt = db.prepare(sql);
-  const rows = stmt.all(...params) as any[];
-  
-  return rows.map(row => ({
-    id: row.id,
-    name: row.name,
-    displayName: row.displayName,
-    description: row.description,
-    colors: JSON.parse(row.colors),
-    isPublic: Boolean(row.isPublic),
-    authorId: row.authorId,
-    authorName: row.authorName,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    tags: JSON.parse(row.tags || '[]'),
-    downloadCount: row.downloadCount,
-    rating: row.rating,
-    ratingCount: row.ratingCount
-  }));
-}
-
-export function deleteTheme(id: string): boolean {
-  const stmt = db.prepare('DELETE FROM themes WHERE id = ?');
-  const result = stmt.run(id);
-  return result.changes > 0;
-}
-
-export function incrementThemeDownloadCount(id: string): boolean {
-  const stmt = db.prepare('UPDATE themes SET downloadCount = downloadCount + 1 WHERE id = ?');
-  const result = stmt.run(id);
-  return result.changes > 0;
 }
 
 // HITL helper functions
@@ -361,7 +234,9 @@ export function updateEventHITLResponse(id: number, response: any): HookEvent | 
   stmt.run(JSON.stringify(status), id);
 
   const selectStmt = db.prepare(`
-    SELECT id, source_app, session_id, hook_event_type, payload, chat, summary, timestamp, humanInTheLoop, humanInTheLoopStatus, model_name
+    SELECT id, source_app, session_id, hook_event_type, payload, chat, summary, timestamp,
+           humanInTheLoop, humanInTheLoopStatus, model_name, idempotency_key,
+           trace_id, span_id, parent_span_id
     FROM events
     WHERE id = ?
   `);
@@ -380,7 +255,11 @@ export function updateEventHITLResponse(id: number, response: any): HookEvent | 
     timestamp: row.timestamp,
     humanInTheLoop: row.humanInTheLoop ? JSON.parse(row.humanInTheLoop) : undefined,
     humanInTheLoopStatus: row.humanInTheLoopStatus ? JSON.parse(row.humanInTheLoopStatus) : undefined,
-    model_name: row.model_name || undefined
+    model_name: row.model_name || undefined,
+    idempotency_key: row.idempotency_key || undefined,
+    trace_id: row.trace_id || undefined,
+    span_id: row.span_id || undefined,
+    parent_span_id: row.parent_span_id || undefined
   };
 }
 
