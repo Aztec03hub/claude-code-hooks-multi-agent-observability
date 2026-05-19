@@ -120,6 +120,17 @@ const server = Bun.serve({
       return new Response(null, { headers });
     }
     
+    // GET /health - liveness probe (Panakoes telemetry-status.sh)
+    // Returns 200 OK with a tiny JSON body. Cheap; no DB round-trip.
+    // Added 2026-05-19 because upstream lacks a dedicated health endpoint
+    // and clients had to probe GET /events/recent which is heavier.
+    if (url.pathname === '/health' && req.method === 'GET') {
+      return new Response(
+        JSON.stringify({ status: 'ok', service: 'claude-code-hooks-observability', timestamp: Date.now() }),
+        { headers: { ...headers, 'Content-Type': 'application/json' } }
+      );
+    }
+
     // POST /events - Receive new events
     if (url.pathname === '/events' && req.method === 'POST') {
       try {
